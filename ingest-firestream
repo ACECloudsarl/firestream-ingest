@@ -120,6 +120,30 @@ server {
 
         include /etc/nginx/mime.types;
         default_type application/octet-stream;
+
+        # Subtitles — short cache, explicit VTT type for <video> text tracks
+        location ~* /subtitles/.*\.vtt$ {
+            expires 1h;
+            add_header Cache-Control "public, max-age=3600";
+            add_header Access-Control-Allow-Origin "*" always;
+            types {
+                text/vtt vtt;
+            }
+        }
+    }
+
+    # ── Mini poster generation ──────────────────────────────────────
+    location /generate_miniPoster/ {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_connect_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_read_timeout 120s;
     }
 
     # ── Custom poster upload / regeneration ──────────────────────────
@@ -144,9 +168,7 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
 
-        # The upload is initiated by the FireStream homepage. Set these at
-        # Nginx so CORS headers are also present on Nginx-generated errors
-        # (for example 413/502), not only on responses from Node.js.
+        # Keep CORS headers on Nginx-generated errors as well as proxied responses.
         proxy_hide_header Access-Control-Allow-Origin;
         proxy_hide_header Access-Control-Allow-Methods;
         proxy_hide_header Access-Control-Allow-Headers;
@@ -155,8 +177,6 @@ server {
         add_header Access-Control-Allow-Headers "Accept, Content-Type, Authorization, X-Requested-With" always;
         add_header Access-Control-Max-Age "86400" always;
 
-        # Do not forward the browser's preflight request to the upload
-        # parser. Returning here also makes preflight work when Node is down.
         if ($request_method = OPTIONS) {
             return 204;
         }
@@ -168,9 +188,9 @@ server {
         client_max_body_size 20m;
     }
 
-    # ── Mini poster generation ──────────────────────────────────────
-    location /generate_miniPoster/ {
-        proxy_pass http://127.0.0.1:3000;
+    # ── Subtitle upload ─────────────────────────────────────────────
+    location /upload_subtitle/ {
+        proxy_pass http://127.0.0.1:3002;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
@@ -180,6 +200,8 @@ server {
         proxy_connect_timeout 120s;
         proxy_send_timeout 120s;
         proxy_read_timeout 120s;
+
+        client_max_body_size 5m;
     }
 
     # ── DAV Ingest (proxy PUTs from encoder servers) ───────────────

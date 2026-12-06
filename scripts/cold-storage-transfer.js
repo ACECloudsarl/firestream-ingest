@@ -7,6 +7,7 @@ import {
   rename,
   rm,
   stat,
+  statfs,
 } from 'node:fs/promises'
 import path from 'node:path'
 import { spawn, execFileSync } from 'node:child_process'
@@ -19,6 +20,8 @@ const MISSING_SOURCE_RETRY_MINUTES = 24 * 60
 const STAGE_ROOT = process.env.COLD_STAGE_ROOT || '/cold-stage'
 const DEFAULT_MINIMUM_FREE_BYTES = 100_000_000_000
 const MAX_WAITING_INGEST_TRANSFERS = 8
+const LOW_INGEST_SPACE_BYTES = 64 * 1024 ** 3
+const RECOVERY_PREFERRED_VIDEO_BYTES = 1024 ** 3
 const TARGET_UPLOAD_LANES_PER_BOX = 3
 const UPLOAD_WINDOW_PER_LANE = 8
 const FTP_PROGRESS_LOG_MS = 3_000
@@ -413,12 +416,14 @@ const ELIGIBLE_SQL = `
   v."storageId" = $1
   AND v.status = 'active'
   AND v."encodingStatus" = 'completed'
+  AND v."transferStatus" = 'completed'
   AND NOT v."coldStorage"
   AND v."coldStorageStatus" IN ('local', 'failed')
   AND (v."coldStorageRetryAt" IS NULL OR v."coldStorageRetryAt" <= NOW())
   AND COALESCE(v."lastView", v."createdAt") <= NOW() - make_interval(days => $2)
   AND v."clonedFrom" IS NULL
   AND NOT v."hasCopies"
+  AND NOT EXISTS (SELECT 1 FROM cold_storage_staging s WHERE s."videoId" = v.id)
   AND NOT EXISTS (SELECT 1 FROM "Video" child WHERE child."clonedFrom" = v.id)
   AND NOT EXISTS (
     SELECT 1 FROM "Video" shared
@@ -468,17 +473,20 @@ async function countWaitingIngestTransfers(client, storageId) {
   return rows[0].count
 }
 
-async function waitForIngestCapacity(client, storageId, inactivityDays) {
+async function waitForArchiveSlot(client, storageId, inactivityDays, videoId) {
   let paused = false
   let lastLogAt = 0
   while (!shuttingDown) {
-    if ((await fetchStagedBatch(client, storageId, inactivityDays, 1)).ids.length > 0) return true
+    if ((await fetchStagedBatch(client, storageId, inactivityDays, 1, videoId)).ids.length > 0) return 'staged'
+    const filesystem = await statfs(INGEST_DIR)
+    if (filesystem.bavail * filesystem.bsize < LOW_INGEST_SPACE_BYTES) return 'low-space'
+
     const waiting = await countWaitingIngestTransfers(client, storageId)
     if (waiting <= MAX_WAITING_INGEST_TRANSFERS) {
       if (paused) {
         log(`RESUMING: production ingest queue is down to ${waiting} waiting video(s)`)
       }
-      return true
+      return 'normal'
     }
 
     const now = Date.now()
@@ -489,7 +497,7 @@ async function waitForIngestCapacity(client, storageId, inactivityDays) {
     paused = true
     await sleep(INGEST_QUEUE_POLL_MS)
   }
-  return false
+  return null
 }
 
 async function loadStorageBoxes(client) {
@@ -626,7 +634,7 @@ async function dryRun(client, storageId, box, options) {
   }
 }
 
-async function fetchStagedBatch(client, storageId, inactivityDays, limit) {
+async function fetchStagedBatch(client, storageId, inactivityDays, limit, videoId = null) {
   const { rows } = await client.query(
     `SELECT s."videoId" AS id, s.bytes AS "encodedSize"
      FROM cold_storage_staging s
@@ -634,10 +642,11 @@ async function fetchStagedBatch(client, storageId, inactivityDays, limit) {
      WHERE s."storageId" = $1
        AND s.status = 'ready'
        AND (s."retryAt" IS NULL OR s."retryAt" <= NOW())
+       AND ($4::text IS NULL OR s."videoId" = $4)
        AND ${STAGED_ELIGIBLE_SQL}
      ORDER BY s."readyAt", s."videoId"
      LIMIT $3`,
-    [storageId, inactivityDays, limit]
+    [storageId, inactivityDays, limit, videoId]
   )
   return {
     ids: rows.map(row => row.id),
@@ -646,29 +655,42 @@ async function fetchStagedBatch(client, storageId, inactivityDays, limit) {
   }
 }
 
-async function fetchParallelCandidates(client, storageId, inactivityDays, limit) {
+async function fetchParallelCandidates(client, storageId, inactivityDays, limit, recoveryCapacity = null) {
   const { rows } = await client.query(
     `SELECT v.id, v."encodedSize" FROM "Video" v WHERE ${ELIGIBLE_SQL}
-     ORDER BY NULLIF(v."encodedSize", 0) ASC NULLS LAST,
+       AND ($4::bigint IS NULL OR v."encodedSize" IS NULL OR v."encodedSize" <= $4)
+     ORDER BY CASE WHEN $4 IS NOT NULL AND v."encodedSize" > 0
+                   THEN LEAST(v."encodedSize", $5::bigint) END DESC NULLS LAST,
+              NULLIF(v."encodedSize", 0) ASC NULLS LAST,
               COALESCE(v."lastView", v."createdAt"), v.id LIMIT $3`,
-    [storageId, inactivityDays, limit]
+    [storageId, inactivityDays, limit, recoveryCapacity, RECOVERY_PREFERRED_VIDEO_BYTES]
   )
   return rows.map(row => ({ id: row.id, bytes: Number(row.encodedSize) }))
 }
 
 async function claimCandidate(client, storageId, inactivityDays, videoId) {
-  const { rows } = await client.query(
-    `UPDATE "Video" v
-     SET "coldStorageStatus" = 'archiving',
-         "coldStorageUpdatedAt" = NOW(),
-         "coldStorageRetryAt" = NULL,
-         "coldStorageError" = NULL
-     WHERE v.id = $3 AND ${ELIGIBLE_SQL}
-     RETURNING v.id, v."userId", v.status, v."encodingStatus", v."encodedPath",
-               v."encodedSize", v."lastView", v."createdAt"`,
-    [storageId, inactivityDays, videoId]
-  )
-  return rows[0] || null
+  await client.query('BEGIN')
+  try {
+    // Staging claims this same row before creating its reservation. Check
+    // eligibility in a new statement after obtaining the row lock.
+    await client.query(`SELECT id FROM "Video" WHERE id = $1 FOR UPDATE`, [videoId])
+    const { rows } = await client.query(
+      `UPDATE "Video" v
+       SET "coldStorageStatus" = 'archiving',
+           "coldStorageUpdatedAt" = NOW(),
+           "coldStorageRetryAt" = NULL,
+           "coldStorageError" = NULL
+       WHERE v.id = $3 AND ${ELIGIBLE_SQL}
+       RETURNING v.id, v."userId", v.status, v."encodingStatus", v."encodedPath",
+                 v."encodedSize", v."lastView", v."createdAt"`,
+      [storageId, inactivityDays, videoId]
+    )
+    await client.query('COMMIT')
+    return rows[0] || null
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {})
+    throw error
+  }
 }
 
 async function claimStagedCandidate(client, storageId, inactivityDays, videoId) {
@@ -970,6 +992,7 @@ async function finalizeDatabase(client, storageId, video, box, remotePath, inspe
     const stillEligible = current.storageId === storageId
       && current.status === 'active'
       && current.encodingStatus === 'completed'
+      && (video.staged || current.transferStatus === 'completed')
       && current.coldStorageStatus === 'archiving'
       && !current.clonedFrom
       && !current.hasCopies
@@ -1059,14 +1082,15 @@ async function reclaimLocalDirectory(client, sourceDir, videoId) {
   return true
 }
 
-async function processCandidate(pool, storageId, box, videoId, capacity) {
+async function processCandidate(pool, storageId, box, videoId, capacity, staged) {
   const client = await pool.connect()
   let video
   let reserved = 0
   let slot = null
   try {
-    video = await claimStagedCandidate(client, storageId, box.inactivityDays, videoId)
-      || await claimCandidate(client, storageId, box.inactivityDays, videoId)
+    video = staged
+      ? await claimStagedCandidate(client, storageId, box.inactivityDays, videoId)
+      : await claimCandidate(client, storageId, box.inactivityDays, videoId)
     if (!video) return { action: 'stale' }
     const sourceDir = video.staged
       ? await resolveStagedDirectory(video.stagePath)
@@ -1239,7 +1263,7 @@ function assignCandidatesToLanes(candidates, lanes, maximum) {
   return assignments
 }
 
-async function runUploadWindow(pool, storageId, initialAssignments, candidates, maximum, label) {
+async function runUploadWindow(pool, storageId, initialAssignments, candidates, maximum, label, staged) {
   const assignedIds = new Set(initialAssignments.map(assignment => assignment.id))
   const pending = candidates.filter(candidate => !assignedIds.has(candidate.id))
   const active = new Map()
@@ -1254,7 +1278,8 @@ async function runUploadWindow(pool, storageId, initialAssignments, candidates, 
       storageId,
       assignment.box,
       assignment.id,
-      assignment.capacity
+      assignment.capacity,
+      staged
     ).then(result => ({ token, assignment, result }))
     active.set(token, promise)
     launched++
@@ -1332,41 +1357,35 @@ async function main() {
         await sleep(Math.min(...boxes.map(box => box.scanIntervalMs)))
         continue
       }
-      const initialLimit = options.limit === null
+      const stagedInactivityDays = Math.max(...lanes.map(lane => lane.box.inactivityDays))
+      const mode = await waitForArchiveSlot(control, storageId, stagedInactivityDays, options.videoId)
+      if (!mode || shuttingDown) break
+      const hasStagedBatch = mode === 'staged'
+      // Recheck headroom after each direct archive while /home is low.
+      const initialLimit = mode === 'low-space' ? 1 : options.limit === null
         ? lanes.length
         : Math.min(lanes.length, options.limit - handled)
-      const windowLimit = options.once
+      const windowLimit = options.once || mode === 'low-space'
         ? initialLimit
         : options.limit === null
           ? initialLimit * UPLOAD_WINDOW_PER_LANE
           : Math.min(initialLimit * UPLOAD_WINDOW_PER_LANE, options.limit - handled)
-      const stagedInactivityDays = Math.max(...lanes.map(lane => lane.box.inactivityDays))
-      let stagedBatch = options.videoId
-        ? { ids: [], candidates: [], label: 'empty' }
-        : await fetchStagedBatch(control, storageId, stagedInactivityDays, windowLimit)
-      let hasStagedBatch = stagedBatch.ids.length > 0
-      if (!hasStagedBatch) {
-        if (!await waitForIngestCapacity(control, storageId, stagedInactivityDays)) break
-        stagedBatch = options.videoId
-          ? { ids: [], candidates: [], label: 'empty' }
-          : await fetchStagedBatch(control, storageId, stagedInactivityDays, windowLimit)
-        hasStagedBatch = stagedBatch.ids.length > 0
-      }
-      // Staged uploads drain the emergency root buffer and bypass the ingest queue
-      // gate. Normal /home archives still yield to production transfers.
-      if (!hasStagedBatch && !await waitForIngestCapacity(control, storageId, stagedInactivityDays)) break
       let candidates
       let label
-      if (options.videoId && handled === 0) {
-        candidates = [{ id: options.videoId, bytes: 0 }]
-        label = 'explicit video'
-      } else if (hasStagedBatch) {
+      if (hasStagedBatch) {
+        const stagedBatch = await fetchStagedBatch(control, storageId, stagedInactivityDays, windowLimit, options.videoId)
         candidates = stagedBatch.candidates
         label = stagedBatch.label
+      } else if (options.videoId) {
+        candidates = [{ id: options.videoId, bytes: 0 }]
+        label = 'explicit video'
       } else {
         const inactivityDays = Math.max(...lanes.map(lane => lane.box.inactivityDays))
-        candidates = await fetchParallelCandidates(control, storageId, inactivityDays, windowLimit * 4)
-        label = 'eligible local'
+        const recoveryCapacity = mode === 'low-space'
+          ? Math.floor(Math.max(...lanes.map(lane => lane.available)))
+          : null
+        candidates = await fetchParallelCandidates(control, storageId, inactivityDays, windowLimit * 4, recoveryCapacity)
+        label = mode === 'low-space' ? 'low-space recovery' : 'eligible local'
       }
       const assignments = assignCandidatesToLanes(candidates, lanes, initialLimit)
       if (assignments.length === 0) {
@@ -1377,7 +1396,7 @@ async function main() {
         continue
       }
       const batchStartedAt = Date.now()
-      const results = await runUploadWindow(pool, storageId, assignments, candidates, windowLimit, label)
+      const results = await runUploadWindow(pool, storageId, assignments, candidates, windowLimit, label, hasStagedBatch)
       handled += results.length
       const archived = results.filter(result => result.action === 'archived')
       const freed = archived.reduce((sum, result) => sum + result.bytes, 0)
