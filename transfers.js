@@ -11,8 +11,8 @@ const POLL_INTERVAL_MS = 5_000            // Check for new videos every 5s
 const MAX_CONCURRENT = 3                  // Max concurrent video transfers
 const ONCE = process.argv.includes('--once')  // Exit after first batch (testing)
 const PROGRESS_INTERVAL_MS = 3_000        // DB progress update interval
-const ARIA2C_SPLITS = 16                  // -s (split count, only for files > min-split-size)
-const ARIA2C_CONNS = 16                   // -x (connections per server)
+const ARIA2C_SPLITS = 8                   // -s (split count, only for files > min-split-size)
+const ARIA2C_CONNS = 8                    // -x (connections per server)
 const CONFIRM_TIMEOUT_MS = 30_000         // Timeout for encoder confirm POST
 
 // ── DB Pool ─────────────────────────────────────────────────────────
