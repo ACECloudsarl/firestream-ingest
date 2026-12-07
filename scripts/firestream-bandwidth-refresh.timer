@@ -1,9 +1,11 @@
 [Unit]
-Description=Refresh FireStream Storage Box bandwidth destinations every five minutes
+Description=Refresh FireStream bandwidth policy and Storage Box destinations
 
 [Timer]
 OnBootSec=2min
 OnUnitActiveSec=5min
+OnCalendar=*-*-* 00,15:00:00 Europe/Berlin
+AccuracySec=1s
 
 [Install]
 WantedBy=timers.target

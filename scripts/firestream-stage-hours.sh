@@ -13,11 +13,11 @@ status=$(pm2 jlist | node -e '
   console.log(job.pm2_env.status)
 ')
 
-if (( 10#${hour} >= 17 || available < 64 * 1024 ** 3 )); then
+if (( 10#${hour} >= 15 || available < 500 * 1024 ** 3 )); then
   case "${status}" in
     stopped|stopping|errored) ;;
     *) pm2 stop 9 ;;
   esac
-elif (( available >= 100 * 1024 ** 3 )) && [[ ${status} == stopped ]]; then
+elif [[ ${status} == stopped ]]; then
   pm2 start 9
 fi

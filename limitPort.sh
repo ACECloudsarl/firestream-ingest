@@ -10,6 +10,7 @@ readonly TC_HANDLE='1:'
 readonly STORAGE_CLASS='1:10'
 readonly OTHER_CLASS='1:20'
 readonly PLAYBACK_MBIT=970
+readonly ARCHIVE_PRIORITY_BYTES=$((500 * 1024 ** 3))
 readonly -a CDN_IPS=(195.154.239.117 64.31.4.11 64.31.4.25 64.31.4.134)
 readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -78,26 +79,54 @@ fi
 
 storage_ipv4=()
 storage_ipv6=()
-hosts_output=$(node "${SCRIPT_DIR}/scripts/cold-storage-hosts.js") || die 'cannot load active Storage Boxes; existing rules retained'
-mapfile -t STORAGE_HOSTS <<< "${hosts_output}"
-for host in "${STORAGE_HOSTS[@]}"; do
-  [[ ${host} =~ ^[A-Za-z0-9.-]+$ ]] || die 'invalid Storage Box hostname'
-  before=$(( ${#storage_ipv4[@]} + ${#storage_ipv6[@]} ))
-  while IFS= read -r address; do
-    [[ -n ${address} ]] && storage_ipv4+=("${address}")
-  done < <(getent ahostsv4 "${host}" | awk '$2 == "STREAM" { print $1 }' | sort -u)
-  while IFS= read -r address; do
-    [[ -n ${address} ]] && storage_ipv6+=("${address}")
-  done < <(getent ahostsv6 "${host}" | awk '$2 == "STREAM" { print $1 }' | sort -u)
-  (( ${#storage_ipv4[@]} + ${#storage_ipv6[@]} > before )) || die "${host} did not resolve; existing rules retained"
-done
-(( ${#storage_ipv4[@]} + ${#storage_ipv6[@]} > 0 )) \
-  || die 'none of the Storage Box hostnames resolved'
+old_ipv4=()
+old_ipv6=()
+if [[ -f ${STATE_FILE} ]]; then
+  read -r -a old_ipv4 <<< "$(awk -F= '$1 == "storage_ipv4" { print $2 }' "${STATE_FILE}")"
+  read -r -a old_ipv6 <<< "$(awk -F= '$1 == "storage_ipv6" { print $2 }' "${STATE_FILE}")"
+fi
+
+resolve_storage() {
+  local hosts_output host address before
+  local -a hosts
+  hosts_output=$(node "${SCRIPT_DIR}/scripts/cold-storage-hosts.js") || return
+  mapfile -t hosts <<< "${hosts_output}"
+  for host in "${hosts[@]}"; do
+    [[ ${host} =~ ^[A-Za-z0-9.-]+$ ]] || return 1
+    before=$(( ${#storage_ipv4[@]} + ${#storage_ipv6[@]} ))
+    while IFS= read -r address; do
+      [[ -n ${address} ]] && storage_ipv4+=("${address}")
+    done < <(getent ahostsv4 "${host}" | awk '$2 == "STREAM" { print $1 }' | sort -u)
+    while IFS= read -r address; do
+      [[ -n ${address} ]] && storage_ipv6+=("${address}")
+    done < <(getent ahostsv6 "${host}" | awk '$2 == "STREAM" { print $1 }' | sort -u)
+    (( ${#storage_ipv4[@]} + ${#storage_ipv6[@]} > before )) || return 1
+  done
+  (( ${#storage_ipv4[@]} + ${#storage_ipv6[@]} > 0 ))
+}
+
+if ! resolve_storage; then
+  (( ${#old_ipv4[@]} + ${#old_ipv6[@]} > 0 )) || die 'could not resolve any Storage Boxes'
+  echo 'limitPort: using last verified Storage Box addresses' >&2
+  storage_ipv4=("${old_ipv4[@]}")
+  storage_ipv6=("${old_ipv6[@]}")
+fi
 
 mapfile -t storage_ipv4 < <(printf '%s\n' "${storage_ipv4[@]}" | awk 'NF' | sort -u)
 mapfile -t storage_ipv6 < <(printf '%s\n' "${storage_ipv6[@]}" | awk 'NF' | sort -u)
-new_state=$(printf 'interface=%s\nmode=%s\nlimit_mbit=%s\nstorage_ipv4=%s\nstorage_ipv6=%s\n' \
-  "${INTERFACE}" "${MODE}" "${LIMIT_MBIT}" "${storage_ipv4[*]}" "${storage_ipv6[*]}")
+profile=legacy
+if [[ ${MODE} == playback ]]; then
+  profile=playback
+  # Match cold-storage-transfer.js: use space available to applications.
+  hour="$(TZ=Europe/Berlin date +%H)"
+  if read -r blocks block_size < <(stat -f -c '%a %S' /home/server/encodings) \
+    && [[ ${blocks} =~ ^[0-9]+$ && ${block_size} =~ ^[0-9]+$ ]] \
+    && (( 10#${hour} < 15 && blocks * block_size < ARCHIVE_PRIORITY_BYTES )); then
+    profile=archive-recovery
+  fi
+fi
+new_state=$(printf 'interface=%s\nmode=%s\nprofile=%s\nlimit_mbit=%s\nstorage_ipv4=%s\nstorage_ipv6=%s\n' \
+  "${INTERFACE}" "${MODE}" "${profile}" "${LIMIT_MBIT}" "${storage_ipv4[*]}" "${storage_ipv6[*]}")
 if [[ -f ${STATE_FILE} ]] && [[ $(<"${STATE_FILE}") == "${new_state}" && ${root_qdisc} == *"qdisc htb ${TC_HANDLE} root"* ]]; then
   exit 0
 fi
@@ -134,8 +163,14 @@ fi
 tc class replace dev "${INTERFACE}" parent "${TC_HANDLE}" classid 1:1 \
   htb rate "${ceiling}mbit" ceil "${ceiling}mbit" burst 128kb cburst 128kb
 
-# Rebuild destination filters only after resolving all boxes and preparing classes.
-if [[ ${MODE} == playback ]]; then
+# Lower the previously preferred classes before raising the new guarantees.
+if [[ ${profile} == archive-recovery ]]; then
+  set_class "${OTHER_CLASS}" 50 "${ceiling}" 2
+  for index in "${!CDN_IPS[@]}"; do
+    set_class "1:3${index}" 80 "${ceiling}" 1
+  done
+  set_class "${STORAGE_CLASS}" 600 "${ceiling}" 0
+elif [[ ${profile} == playback ]]; then
   set_class "${STORAGE_CLASS}" 30 "${ceiling}" 2
   set_class "${OTHER_CLASS}" 140 "${ceiling}" 1
   for index in "${!CDN_IPS[@]}"; do
@@ -168,12 +203,11 @@ set_filters() {
   done
 }
 
-if ! set_filters storage_ipv4 storage_ipv6; then
+if [[ ${installed} == true || "${old_ipv4[*]}" != "${storage_ipv4[*]}" || "${old_ipv6[*]}" != "${storage_ipv6[*]}" ]] \
+  && ! set_filters storage_ipv4 storage_ipv6; then
   if [[ ${installed} == true ]]; then
     rollback
   elif [[ -f ${STATE_FILE} ]]; then
-    read -r -a old_ipv4 <<< "$(awk -F= '$1 == "storage_ipv4" { print $2 }' "${STATE_FILE}")"
-    read -r -a old_ipv6 <<< "$(awk -F= '$1 == "storage_ipv6" { print $2 }' "${STATE_FILE}")"
     set_filters old_ipv4 old_ipv6 || die 'filter refresh failed and previous filters could not be restored'
   fi
   die 'could not apply destination filters'
@@ -184,5 +218,5 @@ mv -f -- "${STATE_FILE}.tmp" "${STATE_FILE}"
 installed=false
 trap - ERR
 
-echo "limitPort: ${INTERFACE} ${MODE} policy active at ${LIMIT_MBIT} Mbit/s"
+echo "limitPort: ${INTERFACE} ${profile} policy active at ${LIMIT_MBIT} Mbit/s"
 tc class show dev "${INTERFACE}" | awk '$2 == "htb"'

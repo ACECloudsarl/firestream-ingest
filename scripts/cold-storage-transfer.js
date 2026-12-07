@@ -22,6 +22,9 @@ const DEFAULT_MINIMUM_FREE_BYTES = 100_000_000_000
 const MAX_WAITING_INGEST_TRANSFERS = 8
 const LOW_INGEST_SPACE_BYTES = 64 * 1024 ** 3
 const RECOVERED_INGEST_SPACE_BYTES = 100 * 1024 ** 3
+const OFF_PEAK_RECOVERY_BYTES = 500 * 1024 ** 3
+const OFF_PEAK_RECOVERY_LANES = 3
+const berlinHour = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Berlin', hour: 'numeric', hourCycle: 'h23' })
 const RECOVERY_PREFERRED_VIDEO_BYTES = 1024 ** 3
 const TARGET_UPLOAD_LANES_PER_BOX = 3
 const UPLOAD_WINDOW_PER_LANE = 8
@@ -480,8 +483,11 @@ async function waitForArchiveSlot(client, storageId, inactivityDays, videoId, re
   while (!shuttingDown) {
     if (videoId && (await fetchStagedBatch(client, storageId, inactivityDays, 1, videoId)).ids.length > 0) return 'staged'
     const filesystem = await statfs(INGEST_DIR)
+    const available = filesystem.bavail * filesystem.bsize
+    // Keep this window and threshold aligned with the origin's bandwidth policy.
+    if (!videoId && available < OFF_PEAK_RECOVERY_BYTES && Number(berlinHour.format()) < 15) return 'off-peak-recovery'
     const recoveryThreshold = recoveringSpace ? RECOVERED_INGEST_SPACE_BYTES : LOW_INGEST_SPACE_BYTES
-    if (filesystem.bavail * filesystem.bsize < recoveryThreshold) return 'low-space'
+    if (available < recoveryThreshold) return 'low-space'
     if (!videoId && (await fetchStagedBatch(client, storageId, inactivityDays, 1)).ids.length > 0) return 'staged'
 
     const waiting = await countWaitingIngestTransfers(client, storageId)
@@ -1316,14 +1322,17 @@ async function runUploadWindow(pool, storageId, initialAssignments, candidates, 
   return results
 }
 
-async function selectRecoveryAssignments(client, storageId, days, lanes, maximum) {
+async function selectRecoveryAssignments(client, storageId, days, lanes, maximum, offPeak) {
+  const directLimit = offPeak ? Math.min(maximum, OFF_PEAK_RECOVERY_LANES) : 1
   const capacity = Math.floor(Math.max(...lanes.map(lane => lane.available)))
-  const local = await fetchParallelCandidates(client, storageId, days, 4, capacity)
-  const [direct] = assignCandidatesToLanes(local, lanes, 1)
-  if (direct) direct.recovery = true
+  const local = await fetchParallelCandidates(client, storageId, days, directLimit * 4, capacity)
+  const directAssignments = assignCandidatesToLanes(local, lanes, directLimit)
+  for (const assignment of directAssignments) assignment.recovery = true
+  if (offPeak && directAssignments.length > 0) return { hasDirect: true, assignments: directAssignments }
 
+  const [direct] = directAssignments
   const remaining = maximum - Number(Boolean(direct))
-  if (remaining === 0) return { direct, assignments: [direct] }
+  if (remaining === 0) return { hasDirect: true, assignments: [direct] }
 
   // Reserve one existing lane for /home and account for its estimated bytes
   // when assigning staged files to other lanes sharing the same box.
@@ -1337,7 +1346,7 @@ async function selectRecoveryAssignments(client, storageId, days, lanes, maximum
   const staged = await fetchStagedBatch(client, storageId, days, remaining * 4)
   const assignments = assignCandidatesToLanes(staged.candidates, stagedLanes, remaining)
   if (direct) assignments.unshift(direct)
-  return { direct, assignments }
+  return { hasDirect: Boolean(direct), assignments }
 }
 
 async function main() {
@@ -1370,7 +1379,7 @@ async function main() {
     }
 
     let handled = 0
-    let recoveringSpace = false
+    let recoveryMode = null
     let lastRecoveryWarning = 0
     while (!shuttingDown && (options.limit === null || handled < options.limit)) {
       boxes = await loadStorageBoxes(control)
@@ -1388,19 +1397,26 @@ async function main() {
         continue
       }
       const stagedInactivityDays = Math.max(...lanes.map(lane => lane.box.inactivityDays))
-      const mode = await waitForArchiveSlot(control, storageId, stagedInactivityDays, options.videoId, recoveringSpace)
+      const mode = await waitForArchiveSlot(control, storageId, stagedInactivityDays, options.videoId, recoveryMode !== null)
       if (!mode || shuttingDown) break
-      if (recoveringSpace !== (mode === 'low-space')) {
-        recoveringSpace = mode === 'low-space'
-        log(recoveringSpace
-          ? 'low-space recovery started; reserving one direct archive lane until /home has 100 GiB available'
-          : '/home recovery target reached; resuming normal archive selection')
+      const nextRecoveryMode = mode === 'low-space' || mode === 'off-peak-recovery' ? mode : null
+      if (recoveryMode !== nextRecoveryMode) {
+        recoveryMode = nextRecoveryMode
+        if (recoveryMode === 'off-peak-recovery') {
+          log('off-peak /home recovery started: up to three direct archive lanes below 500 GiB available, until 15:00 Berlin time')
+        } else if (recoveryMode === 'low-space') {
+          log('low-space recovery started; reserving one direct archive lane until /home has 100 GiB available')
+        } else {
+          log('dedicated /home recovery ended; resuming normal archive selection')
+        }
       }
 
-      if (recoveringSpace && !options.videoId) {
+      if (recoveryMode && !options.videoId) {
         const maximum = options.limit === null ? lanes.length : Math.min(lanes.length, options.limit - handled)
-        const { direct, assignments } = await selectRecoveryAssignments(control, storageId, stagedInactivityDays, lanes, maximum)
-        if (!direct && Date.now() - lastRecoveryWarning >= INGEST_QUEUE_LOG_MS) {
+        const { hasDirect, assignments } = await selectRecoveryAssignments(
+          control, storageId, stagedInactivityDays, lanes, maximum, recoveryMode === 'off-peak-recovery'
+        )
+        if (!hasDirect && Date.now() - lastRecoveryWarning >= INGEST_QUEUE_LOG_MS) {
           log('no eligible direct archive fits a Storage Box during /home recovery; continuing staged work when available')
           lastRecoveryWarning = Date.now()
         }
