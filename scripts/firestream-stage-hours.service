@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep FireStream cold staging out of playback peaks
+After=pm2-root.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=16min
+WorkingDirectory=/opt/firestream-ingest
+Environment=PM2_HOME=/root/.pm2
+Environment=PATH=/root/.nvm/versions/node/v26.3.1/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/bin/bash /opt/firestream-ingest/scripts/firestream-stage-hours.sh

@@ -21,6 +21,7 @@ const STAGE_ROOT = process.env.COLD_STAGE_ROOT || '/cold-stage'
 const DEFAULT_MINIMUM_FREE_BYTES = 100_000_000_000
 const MAX_WAITING_INGEST_TRANSFERS = 8
 const LOW_INGEST_SPACE_BYTES = 64 * 1024 ** 3
+const RECOVERED_INGEST_SPACE_BYTES = 100 * 1024 ** 3
 const RECOVERY_PREFERRED_VIDEO_BYTES = 1024 ** 3
 const TARGET_UPLOAD_LANES_PER_BOX = 3
 const UPLOAD_WINDOW_PER_LANE = 8
@@ -473,13 +474,15 @@ async function countWaitingIngestTransfers(client, storageId) {
   return rows[0].count
 }
 
-async function waitForArchiveSlot(client, storageId, inactivityDays, videoId) {
+async function waitForArchiveSlot(client, storageId, inactivityDays, videoId, recoveringSpace) {
   let paused = false
   let lastLogAt = 0
   while (!shuttingDown) {
-    if ((await fetchStagedBatch(client, storageId, inactivityDays, 1, videoId)).ids.length > 0) return 'staged'
+    if (videoId && (await fetchStagedBatch(client, storageId, inactivityDays, 1, videoId)).ids.length > 0) return 'staged'
     const filesystem = await statfs(INGEST_DIR)
-    if (filesystem.bavail * filesystem.bsize < LOW_INGEST_SPACE_BYTES) return 'low-space'
+    const recoveryThreshold = recoveringSpace ? RECOVERED_INGEST_SPACE_BYTES : LOW_INGEST_SPACE_BYTES
+    if (filesystem.bavail * filesystem.bsize < recoveryThreshold) return 'low-space'
+    if (!videoId && (await fetchStagedBatch(client, storageId, inactivityDays, 1)).ids.length > 0) return 'staged'
 
     const waiting = await countWaitingIngestTransfers(client, storageId)
     if (waiting <= MAX_WAITING_INGEST_TRANSFERS) {
@@ -1258,7 +1261,7 @@ function assignCandidatesToLanes(candidates, lanes, maximum) {
     if (Number.isFinite(bytes) && bytes > 0) {
       plannedBytes.set(lane.box.id, (plannedBytes.get(lane.box.id) || 0) + bytes)
     }
-    assignments.push({ ...lane, id: candidate.id })
+    assignments.push({ ...lane, id: candidate.id, estimatedBytes: Number.isFinite(bytes) && bytes > 0 ? bytes : 0 })
   }
   return assignments
 }
@@ -1272,14 +1275,15 @@ async function runUploadWindow(pool, storageId, initialAssignments, candidates, 
 
   function launch(assignment) {
     const token = Symbol(assignment.id)
-    log(`box ${assignment.box.id}: selected ${assignment.id} (${label}); lane ${assignment.lane}`)
+    const assignmentLabel = assignment.recovery ? 'low-space recovery' : label
+    log(`box ${assignment.box.id}: selected ${assignment.id} (${assignmentLabel}); lane ${assignment.lane}`)
     const promise = processCandidate(
       pool,
       storageId,
       assignment.box,
       assignment.id,
       assignment.capacity,
-      staged
+      staged && !assignment.recovery
     ).then(result => ({ token, assignment, result }))
     active.set(token, promise)
     launched++
@@ -1312,6 +1316,30 @@ async function runUploadWindow(pool, storageId, initialAssignments, candidates, 
   return results
 }
 
+async function selectRecoveryAssignments(client, storageId, days, lanes, maximum) {
+  const capacity = Math.floor(Math.max(...lanes.map(lane => lane.available)))
+  const local = await fetchParallelCandidates(client, storageId, days, 4, capacity)
+  const [direct] = assignCandidatesToLanes(local, lanes, 1)
+  if (direct) direct.recovery = true
+
+  const remaining = maximum - Number(Boolean(direct))
+  if (remaining === 0) return { direct, assignments: [direct] }
+
+  // Reserve one existing lane for /home and account for its estimated bytes
+  // when assigning staged files to other lanes sharing the same box.
+  const stagedLanes = direct
+    ? lanes.flatMap(lane => {
+      if (lane.box.id !== direct.box.id) return [lane]
+      if (lane.lane === direct.lane) return []
+      return [{ ...lane, available: lane.available - direct.estimatedBytes }]
+    })
+    : lanes
+  const staged = await fetchStagedBatch(client, storageId, days, remaining * 4)
+  const assignments = assignCandidatesToLanes(staged.candidates, stagedLanes, remaining)
+  if (direct) assignments.unshift(direct)
+  return { direct, assignments }
+}
+
 async function main() {
   const options = parseArgs(process.argv.slice(2))
   if (options.help) return usage()
@@ -1342,6 +1370,8 @@ async function main() {
     }
 
     let handled = 0
+    let recoveringSpace = false
+    let lastRecoveryWarning = 0
     while (!shuttingDown && (options.limit === null || handled < options.limit)) {
       boxes = await loadStorageBoxes(control)
       boxes = await refreshStorageBoxUsage(control, boxes)
@@ -1358,14 +1388,40 @@ async function main() {
         continue
       }
       const stagedInactivityDays = Math.max(...lanes.map(lane => lane.box.inactivityDays))
-      const mode = await waitForArchiveSlot(control, storageId, stagedInactivityDays, options.videoId)
+      const mode = await waitForArchiveSlot(control, storageId, stagedInactivityDays, options.videoId, recoveringSpace)
       if (!mode || shuttingDown) break
+      if (recoveringSpace !== (mode === 'low-space')) {
+        recoveringSpace = mode === 'low-space'
+        log(recoveringSpace
+          ? 'low-space recovery started; reserving one direct archive lane until /home has 100 GiB available'
+          : '/home recovery target reached; resuming normal archive selection')
+      }
+
+      if (recoveringSpace && !options.videoId) {
+        const maximum = options.limit === null ? lanes.length : Math.min(lanes.length, options.limit - handled)
+        const { direct, assignments } = await selectRecoveryAssignments(control, storageId, stagedInactivityDays, lanes, maximum)
+        if (!direct && Date.now() - lastRecoveryWarning >= INGEST_QUEUE_LOG_MS) {
+          log('no eligible direct archive fits a Storage Box during /home recovery; continuing staged work when available')
+          lastRecoveryWarning = Date.now()
+        }
+        if (assignments.length > 0) {
+          const results = await runUploadWindow(pool, storageId, assignments, [], assignments.length, 'locally staged', true)
+          handled += results.length
+          if (options.once) break
+          if (!shuttingDown) await purgeTerminalColdVideo(pool, storageId, boxesById)
+          continue
+        }
+        if (await purgeTerminalColdVideo(pool, storageId, boxesById)) continue
+        if (options.once) break
+        await sleep(Math.min(...boxes.map(box => box.scanIntervalMs)))
+        continue
+      }
+
       const hasStagedBatch = mode === 'staged'
-      // Recheck headroom after each direct archive while /home is low.
-      const initialLimit = mode === 'low-space' ? 1 : options.limit === null
+      const initialLimit = options.videoId ? 1 : options.limit === null
         ? lanes.length
         : Math.min(lanes.length, options.limit - handled)
-      const windowLimit = options.once || mode === 'low-space'
+      const windowLimit = options.once || options.videoId
         ? initialLimit
         : options.limit === null
           ? initialLimit * UPLOAD_WINDOW_PER_LANE
@@ -1381,11 +1437,8 @@ async function main() {
         label = 'explicit video'
       } else {
         const inactivityDays = Math.max(...lanes.map(lane => lane.box.inactivityDays))
-        const recoveryCapacity = mode === 'low-space'
-          ? Math.floor(Math.max(...lanes.map(lane => lane.available)))
-          : null
-        candidates = await fetchParallelCandidates(control, storageId, inactivityDays, windowLimit * 4, recoveryCapacity)
-        label = mode === 'low-space' ? 'low-space recovery' : 'eligible local'
+        candidates = await fetchParallelCandidates(control, storageId, inactivityDays, windowLimit * 4)
+        label = 'eligible local'
       }
       const assignments = assignCandidatesToLanes(candidates, lanes, initialLimit)
       if (assignments.length === 0) {

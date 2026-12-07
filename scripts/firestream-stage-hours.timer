@@ -1,0 +1,10 @@
+[Unit]
+Description=Reconcile FireStream cold staging hours and free space
+
+[Timer]
+OnCalendar=*-*-* *:00:00 Europe/Berlin
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
