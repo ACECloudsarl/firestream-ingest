@@ -12,6 +12,7 @@ readonly OTHER_CLASS='1:20'
 readonly PLAYBACK_MBIT=970
 readonly ARCHIVE_PRIORITY_BYTES=$((500 * 1024 ** 3))
 readonly -a CDN_IPS=(195.154.239.117 64.31.4.11 64.31.4.25 64.31.4.134)
+readonly -a CDN_RECOVERY_MBIT=(300 65 175 220)
 readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 die() {
@@ -125,7 +126,7 @@ if [[ ${MODE} == playback ]]; then
     profile=archive-recovery
   fi
 fi
-new_state=$(printf 'interface=%s\nmode=%s\nprofile=%s\nlimit_mbit=%s\nstorage_ipv4=%s\nstorage_ipv6=%s\n' \
+new_state=$(printf 'interface=%s\nmode=%s\nprofile=%s\npolicy_version=2\nlimit_mbit=%s\nstorage_ipv4=%s\nstorage_ipv6=%s\n' \
   "${INTERFACE}" "${MODE}" "${profile}" "${LIMIT_MBIT}" "${storage_ipv4[*]}" "${storage_ipv6[*]}")
 if [[ -f ${STATE_FILE} ]] && [[ $(<"${STATE_FILE}") == "${new_state}" && ${root_qdisc} == *"qdisc htb ${TC_HANDLE} root"* ]]; then
   exit 0
@@ -165,11 +166,13 @@ tc class replace dev "${INTERFACE}" parent "${TC_HANDLE}" classid 1:1 \
 
 # Lower the previously preferred classes before raising the new guarantees.
 if [[ ${profile} == archive-recovery ]]; then
-  set_class "${OTHER_CLASS}" 50 "${ceiling}" 2
+  # Reserve more bandwidth for archives than at peak and let CDN traffic
+  # borrow first. The peer shares reflect peak demand on this origin.
+  set_class "${STORAGE_CLASS}" 150 "${ceiling}" 1
+  set_class "${OTHER_CLASS}" 60 "${ceiling}" 2
   for index in "${!CDN_IPS[@]}"; do
-    set_class "1:3${index}" 80 "${ceiling}" 1
+    set_class "1:3${index}" "${CDN_RECOVERY_MBIT[index]}" "${ceiling}" 0
   done
-  set_class "${STORAGE_CLASS}" 600 "${ceiling}" 0
 elif [[ ${profile} == playback ]]; then
   set_class "${STORAGE_CLASS}" 30 "${ceiling}" 2
   set_class "${OTHER_CLASS}" 140 "${ceiling}" 1
